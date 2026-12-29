@@ -185,6 +185,22 @@ Compatível com **Claude Desktop**, **Claude Code**, **Codex CLI**, **Grok Build
 
 Com uma chave de API de um tenant, `tools/list` e `GET /_sidecar/mcp` omitem as ferramentas administrativas `erp_gateway_metrics` e `erp_list_webhook_dlq`. A chave de administrador e o transporte `stdio` continuam exibindo o catálogo completo.
 
+### OAuth somente para leitura no MCP via HTTP
+
+Mantenha as chaves do sidecar para as demais rotas. Para permitir que um cliente consulte quatro relatórios do próprio tenant, defina as três URLs e publique o endpoint via HTTPS. Deixe as três variáveis em branco para manter o OAuth desativado.
+
+```dotenv
+SIDECAR_MCP_OAUTH_RESOURCE=https://erp.example.com/_sidecar/mcp
+SIDECAR_MCP_OAUTH_ISSUER=https://id.example.com/
+SIDECAR_MCP_OAUTH_JWKS_URI=https://id.example.com/.well-known/jwks.json
+```
+
+Configure o servidor de autorização externo para exigir PKCE com S256 no fluxo de código de autorização. Ele deve emitir tokens de acesso RS256 com `typ: at+jwt`, o emissor exato, a URL do recurso como audiência, `exp`, `iat`, `sub`, `client_id`, `jti`, `tenant_id` e o escopo `mcp:read` na lista de escopos separados por espaço. O emissor deve determinar o tenant com base no vínculo do usuário. O cliente não pode escolher esse valor. Use de 1 a 64 caracteres em `tenant_id` (letras ASCII, dígitos, sublinhados ou hífens). Omita os seletores de tenant na requisição ou use o mesmo valor.
+
+Com o OAuth ativado, o cabeçalho Origin no endpoint MCP, quando presente, deve corresponder à origem do recurso. A regra também vale para requisições com chave de API. Clientes sem o cabeçalho Origin podem continuar usando suas chaves.
+
+Sem autenticação, a resposta 401 indica `/.well-known/oauth-protected-resource/_sidecar/mcp`. Os mesmos metadados estão disponíveis no caminho well-known da raiz. Clientes OAuth podem listar e executar `erp_bi_summary`, `erp_sales_daily`, `erp_bi_cashflow` e `erp_low_stock_products`. Essas ferramentas consultam a base local. O escopo não dá acesso a sincronização, escrita, ferramentas administrativas, recursos, prompts ou outras rotas HTTP.
+
 ### Claude Desktop, Claude Code, Grok Build e Antigravity (`stdio` JSON)
 
 ```json

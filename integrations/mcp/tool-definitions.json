@@ -16,7 +16,7 @@
         "properties": {
           "tenantId": {
             "type": "string",
-            "description": "Optional tenant ID (default: 'default')."
+            "description": "Defaults to the scoped tenant when present, otherwise 'default'."
           }
         }
       }
@@ -45,7 +45,7 @@
         "properties": {
           "tenantId": {
             "type": "string",
-            "description": "Optional tenant ID (default: 'default')."
+            "description": "Defaults to the scoped tenant when present, otherwise 'default'."
           },
           "tenant": {
             "type": "string",

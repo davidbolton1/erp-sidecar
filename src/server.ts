@@ -59,6 +59,7 @@ import {
   type EvolutionSendTextInput,
 } from "./modules/evolution-service.js";
 import { runHomologationFlow } from "./modules/homologation-runner.js";
+import { createMcpOAuth, MCP_METADATA, MCP_PATH } from "./modules/mcp-oauth.js";
 import { SidecarMcpServer } from "./modules/mcp-server.js";
 import {
   MercadoLivreService,
@@ -124,6 +125,7 @@ export type SidecarAppEnv = {
     traceId: string;
     spanId: string;
     scopedTenantId?: string;
+    mcpOAuthRead?: boolean;
     isAdmin: boolean;
   };
 };
@@ -239,6 +241,10 @@ export function createSidecarApp(
   config: SidecarConfig,
   options: CreateSidecarOptions = {}
 ): SidecarRuntime {
+  if (config.mcpOAuth && !config.adminKey && !Object.keys(config.tenantApiKeys).length) {
+    throw new Error("MCP OAuth requires existing sidecar keys for the other protected routes.");
+  }
+  const mcpOAuth = config.mcpOAuth && createMcpOAuth(config.mcpOAuth);
   const store = options.store ?? createDefaultStore(config);
   const metrics = new MetricsRegistry();
   const rateLimiter = new TenantRateLimiter(
@@ -585,6 +591,12 @@ export function createSidecarApp(
     "/_sidecar/webhooks/dlq",
   ]);
 
+  if (mcpOAuth) {
+    for (const path of [MCP_METADATA, MCP_METADATA + MCP_PATH]) {
+      app.get(path, (c) => c.json(mcpOAuth.metadata));
+    }
+  }
+
   // Fail-closed access control & tenant authorization middleware for control-plane & ERP proxy routes
   app.use("*", async (c, next) => {
     const path = c.req.path;
@@ -633,6 +645,53 @@ export function createSidecarApp(
       );
     }
 
+    const headerKey = c.req.header("x-sidecar-key");
+    const authHeader = c.req.header("authorization") ?? "";
+    const bearerKey = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const provided = headerKey || bearerKey;
+
+    const isAdmin = Boolean(provided && config.adminKey && timingSafeStringEqual(provided, config.adminKey));
+    let matchedTenant: string | null = null;
+    if (provided && !isAdmin) {
+      for (const [configuredTenant, configuredKey] of tenantKeyEntries) {
+        if (timingSafeStringEqual(provided, configuredKey)) matchedTenant = configuredTenant;
+      }
+    }
+
+    // OAuth is scoped to the HTTP MCP endpoint. Preserve API-key precedence and
+    // handle the token's tenant before applying the legacy default tenant.
+    if (mcpOAuth && path === MCP_PATH) {
+      const origin = c.req.header("origin");
+      if (origin !== undefined && origin !== mcpOAuth.origin) {
+        return c.json({ error: "invalid_origin" }, 403);
+      }
+      if (!headerKey && !isAdmin && !matchedTenant) {
+        const bearer = /^Bearer +([^ ]+)$/i.exec(authHeader)?.[1];
+        const grant = bearer ? await mcpOAuth.verify(bearer) : null;
+        if (grant === "unavailable") {
+          return c.json({ error: "temporarily_unavailable" }, 503);
+        }
+        if (!grant) {
+          const error = authHeader ? ', error="invalid_token"' : "";
+          c.header("WWW-Authenticate", mcpOAuth.challenge + error);
+          return c.json({ error: "unauthorized" }, 401);
+        }
+        if (!grant.canRead) {
+          c.header("WWW-Authenticate", mcpOAuth.challenge + ', error="insufficient_scope"');
+          return c.json({ error: "insufficient_scope" }, 403);
+        }
+        const selectors = [c.req.header("x-tenant-id"), ...(c.req.queries("tenant") ?? [])];
+        if (selectors.some(v => v !== undefined && v !== grant.tenant) ||
+            (allowedTenantSet && !allowedTenantSet.has(grant.tenant))) {
+          return c.json({ error: "tenant_unauthorized" }, 403);
+        }
+        c.set("isAdmin", false);
+        c.set("scopedTenantId", grant.tenant);
+        c.set("mcpOAuthRead", true);
+        return next();
+      }
+    }
+
     const tenantId = resolveTenantId(c);
 
     // 2. Enforce tenant allowlist when SIDECAR_ALLOWED_TENANTS is configured
@@ -648,11 +707,6 @@ export function createSidecarApp(
 
     // 3. Enforce constant-time API key & per-tenant authorization when keys are configured
     if (hasAnyAuthKey) {
-      const headerKey = c.req.header("x-sidecar-key");
-      const authHeader = c.req.header("authorization") ?? "";
-      const bearerKey = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-      const provided = headerKey || bearerKey;
-
       if (!provided) {
         return c.json(
           {
@@ -663,18 +717,7 @@ export function createSidecarApp(
         );
       }
 
-      const isAdmin = Boolean(
-        config.adminKey && timingSafeStringEqual(provided, config.adminKey)
-      );
-
       if (!isAdmin) {
-        let matchedTenant: string | null = null;
-        for (const [configuredTenant, configuredKey] of tenantKeyEntries) {
-          if (timingSafeStringEqual(provided, configuredKey)) {
-            matchedTenant = configuredTenant;
-          }
-        }
-
         if (!matchedTenant) {
           return c.json(
             {
@@ -824,7 +867,15 @@ export function createSidecarApp(
     const tools = mcp.listTools({
       scopedTenantId: c.get("scopedTenantId"),
       isAdmin: c.get("isAdmin"),
+      mcpOAuthRead: c.get("mcpOAuthRead"),
     });
+    if (c.get("mcpOAuthRead")) {
+      return c.json({
+        name: "erp-sidecar", version: APP_VERSION, transport: ["streamable-http"],
+        resourcesCount: 0, promptsCount: 0, prompts: [], toolsCount: tools.length,
+        tools: tools.map(({ name, description }) => ({ name, description })),
+      });
+    }
     return c.json({
       name: "erp-sidecar",
       version: APP_VERSION,
@@ -861,6 +912,7 @@ export function createSidecarApp(
     const scopedTenantId = c.get("scopedTenantId");
     const isAdmin = c.get("isAdmin");
     const mcpCtx = {
+      mcpOAuthRead: c.get("mcpOAuthRead"),
       scopedTenantId,
       isAdmin,
       callerIdentity:

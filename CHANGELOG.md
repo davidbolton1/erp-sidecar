@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Optional HTTP MCP resource metadata and tenant-scoped OAuth access to four local reports (#31). Existing API keys and stdio keep their access.
+
 ### Fixed
 - The MCP HTTP overview and `tools/list` now omit both admin-only tools for tenant API keys. The overview count reflects the filtered list.
 

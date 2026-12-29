@@ -117,6 +117,8 @@ export interface McpServerDeps {
 }
 
 export interface McpRequestContext {
+  /** Verified, tenant-bound mcp:read grant on the HTTP endpoint. */
+  mcpOAuthRead?: boolean;
   /** When set on a non-admin request, restricts all tool/resource calls strictly to this tenant. */
   scopedTenantId?: string;
   /** True for SIDECAR_ADMIN_KEY, local stdio, or unauthenticated sandbox mode. */
@@ -124,6 +126,11 @@ export interface McpRequestContext {
   /** Non-secret caller identity recorded in approval audit logs (e.g. 'admin', 'tenant:acme', 'stdio'). */
   callerIdentity?: string;
 }
+
+// Explicit allowlist: adding a new tool cannot silently expand OAuth access.
+const OAUTH_READ_TOOLS = new Set([
+  "erp_bi_summary", "erp_sales_daily", "erp_bi_cashflow", "erp_low_stock_products",
+]);
 
 const ADMIN_ONLY_MCP_TOOLS = new Set([
   "erp_list_webhook_dlq",
@@ -240,7 +247,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        tenantId: { type: "string", description: "Optional tenant ID (default: 'default')." },
+        tenantId: { type: "string", description: "Defaults to the scoped tenant when present, otherwise 'default'." },
       },
     },
   },
@@ -263,7 +270,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        tenantId: { type: "string", description: "Optional tenant ID (default: 'default')." },
+        tenantId: { type: "string", description: "Defaults to the scoped tenant when present, otherwise 'default'." },
         tenant: { type: "string", description: "Optional alias for tenantId." },
         from: { type: "string", description: "Optional start date filter (YYYY-MM-DD)." },
         to: { type: "string", description: "Optional end date filter (YYYY-MM-DD)." },
@@ -1101,6 +1108,9 @@ export class SidecarMcpServer {
   constructor(private readonly deps: McpServerDeps) {}
 
   listTools(ctx: McpRequestContext = {}): McpToolDefinition[] {
+    if (ctx.mcpOAuthRead) {
+      return MCP_TOOLS.filter((tool) => OAUTH_READ_TOOLS.has(tool.name));
+    }
     if (ctx.scopedTenantId && ctx.isAdmin !== true) {
       return MCP_TOOLS.filter((tool) => !ADMIN_ONLY_MCP_TOOLS.has(tool.name));
     }
@@ -1531,10 +1541,31 @@ export class SidecarMcpServer {
     params: Record<string, unknown>,
     ctx: McpRequestContext = {}
   ): Promise<unknown> {
+    if (ctx.mcpOAuthRead) {
+      if (!ctx.scopedTenantId || !["initialize", "ping", "tools/list", "tools/call"].includes(method)) {
+        throw new McpMethodNotFoundError("Method unavailable for this scope.");
+      }
+      if (method === "tools/call") {
+        if (typeof params.name !== "string" || !OAUTH_READ_TOOLS.has(params.name)) {
+          throw new McpMethodNotFoundError("Tool unavailable for this scope.");
+        }
+        const args = params.arguments as Record<string, unknown> | undefined;
+        if ([args?.tenantId, args?.tenant].some(v => v !== undefined && v !== ctx.scopedTenantId)) {
+          throw new Error("Tenant unauthorized.");
+        }
+      }
+    }
     switch (method) {
       case "initialize": {
         const clientVersion =
           typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-03-26";
+        if (ctx.mcpOAuthRead) {
+          return {
+            protocolVersion: clientVersion,
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: "erp-sidecar", version: APP_VERSION },
+          };
+        }
         return {
           protocolVersion: clientVersion,
           capabilities: {

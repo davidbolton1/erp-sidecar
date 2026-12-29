@@ -1,3 +1,4 @@
+import { exportJWK, generateKeyPair, SignJWT, UnsecuredJWT } from "jose";
 import crypto from "node:crypto";
 import fs, { readFileSync } from "node:fs";
 import os from "node:os";
@@ -4415,6 +4416,229 @@ describe("Codex CLI & Grok Build MCP integration", () => {
     expect(uiHtml).toContain("Codex CLI");
     expect(uiHtml).toContain("Grok Build");
     expect(uiHtml).toContain("mcpCodexTomlSnippet");
+  });
+});
+
+describe("MCP OAuth resource server", () => {
+  const url = "/_sidecar/mcp";
+  const resource = "https://erp.example.com" + url;
+  const issuer = "https://id.example.com/";
+  const jwksUri = issuer + ".well-known/jwks.json";
+  const config = {
+    mcpOAuth: { issuer, resource, jwksUri },
+    adminKey: "test-admin",
+    tenantApiKeys: { north: "test-north" },
+    allowedTenants: ["north", "south"],
+  };
+  const metadata = "/.well-known/oauth-protected-resource";
+
+  it("publishes only a configured resource and challenges before parsing a request", async () => {
+    const disabled = createTestRuntime({ adminKey: config.adminKey });
+    expect((await disabled.app.request(metadata)).status).toBe(404);
+    expect((await disabled.app.request(url)).headers.has("www-authenticate")).toBe(false);
+    expect(() => loadConfig({ SIDECAR_MCP_OAUTH_ISSUER: issuer })).toThrow();
+    expect(() => createTestRuntime({ mcpOAuth: config.mcpOAuth })).toThrow();
+    for (const bad of ["http://id.example.com", "https://name@id.example.com", issuer + "?tenant=north"]) {
+      expect(() => loadConfig({}, { ...config, mcpOAuth: { ...config.mcpOAuth, issuer: bad } })).toThrow();
+    }
+    for (const invalid of [{ resource: resource + "/other" }, { jwksUri: "http://id.example.com/keys" }]) {
+      expect(() => loadConfig({}, { ...config, mcpOAuth: { ...config.mcpOAuth, ...invalid } })).toThrow();
+    }
+    const enabled = loadConfig({
+      SIDECAR_MCP_OAUTH_ISSUER: issuer,
+      SIDECAR_MCP_OAUTH_RESOURCE: resource,
+      SIDECAR_MCP_OAUTH_JWKS_URI: jwksUri,
+    });
+    expect(enabled.mcpOAuth).toEqual(config.mcpOAuth);
+    const rt = createTestRuntime(config);
+    await rt.init();
+    for (const path of [metadata, metadata + url]) {
+      const res = await rt.app.request(path, { headers: { host: "other.example.com" } });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        resource, authorization_servers: [issuer], scopes_supported: ["mcp:read"],
+        bearer_methods_supported: ["header"],
+      });
+    }
+    const challenge = await rt.app.request(url, { method: "POST", headers: { host: "other.example.com" } });
+    expect(challenge.status).toBe(401);
+    expect(challenge.headers.get("www-authenticate")).toContain(
+      'resource_metadata="https://erp.example.com/.well-known/oauth-protected-resource/_sidecar/mcp"'
+    );
+    expect((await rt.app.request(url, { headers: { origin: "null" } })).status).toBe(403);
+    expect((await rt.app.request(url, { headers: { origin: "https://other.example.com" } })).status).toBe(403);
+  });
+
+  async function testIssuer() {
+    const pair = await generateKeyPair("RS256");
+    const jwk = { ...await exportJWK(pair.publicKey), kid: "test", alg: "RS256" };
+    const now = Math.floor(Date.now() / 1000);
+    const base = {
+      iss: issuer, aud: resource, sub: "sam", client_id: "test-client", jti: "test-id",
+      iat: now, exp: now + 300, scope: "mcp:read", tenant_id: "north",
+    };
+    const sign = (claims = {}, typ = "at+jwt", key = pair.privateKey) =>
+      new SignJWT({ ...base, ...claims }).setProtectedHeader({ typ, alg: "RS256", kid: "test" }).sign(key);
+    return { jwk, sign, base };
+  }
+
+  it("rejects unsigned and symmetric tokens before fetching keys and checks the validity window", async () => {
+    const rt = createTestRuntime(config);
+    await rt.init();
+    const { jwk, sign, base } = await testIssuer();
+    const get = (token: string) => rt.app.request(url, { headers: { authorization: "Bearer " + token } });
+    const keys = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ keys: [jwk] }));
+    try {
+      const symmetric = await new SignJWT(base).setProtectedHeader({ alg: "HS256", typ: "at+jwt", kid: "test" })
+        .sign(crypto.getRandomValues(new Uint8Array(32)));
+      for (const token of [new UnsecuredJWT(base).encode(), symmetric]) {
+        expect((await get(token)).status).toBe(401);
+      }
+      expect(keys).not.toHaveBeenCalled();
+      for (const claims of [{ exp: undefined }, { exp: base.iat - 1 }, { nbf: base.iat + 120 }]) {
+        expect((await get(await sign(claims))).status).toBe(401);
+      }
+      expect((await get(await sign({ nbf: base.iat - 1 }))).status).toBe(200);
+    } finally {
+      keys.mockRestore();
+    }
+  });
+
+  it("keeps API keys local and retries the same access token after the key service recovers", async () => {
+    const logs: AccessLogEntry[] = [];
+    const rt = createTestRuntime(config, { onAccessLog: entry => logs.push(entry) });
+    await rt.init();
+    const { jwk, sign } = await testIssuer();
+    const token = await sign();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const keys = vi.spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new DOMException("synthetic timeout detail", "TimeoutError"))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockImplementation(async () => Response.json({ keys: [jwk] }));
+    const list = (bearer: string, extra = {}) => rt.app.request(url, {
+      method: "POST",
+      headers: { authorization: "Bearer " + bearer, "x-tenant-id": "north", ...extra,
+        "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const count = async (bearer: string, extra = {}) => {
+      const res = await list(bearer, extra);
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { result: { tools: unknown[] } }).result.tools.length;
+    };
+    try {
+      expect(await count(token, { "x-sidecar-key": "test-north" })).toBe(44);
+      expect(await count("test-admin", { origin: "https://erp.example.com" })).toBe(46);
+      expect((await list("test-north", { origin: "https://other.example.com" })).status).toBe(403);
+      expect((await list(token, { "x-sidecar-key": "unknown" })).status).toBe(401);
+      expect(keys).not.toHaveBeenCalled();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await list(token);
+        expect(res.status).toBe(503);
+        expect(res.headers.has("www-authenticate")).toBe(false);
+        expect(await res.json()).toEqual({ error: "temporarily_unavailable" });
+      }
+      expect(await count(token)).toBe(4);
+      expect(await count("test-north")).toBe(44);
+      expect(await count("test-admin")).toBe(46);
+      expect(await count(token)).toBe(4);
+      const invalid = await sign({ aud: "another-resource" });
+      expect((await list(invalid)).status).toBe(401);
+      expect(keys).toHaveBeenCalledTimes(3);
+      expect(logs.map(entry => entry.status)).toEqual(expect.arrayContaining([401, 503, 200]));
+      const output = JSON.stringify([logs, errors.mock.calls]);
+      for (const value of [token, invalid, "synthetic timeout detail", "unexpected", "claim value"]) {
+        expect(output).not.toContain(value);
+      }
+    } finally {
+      errors.mockRestore();
+      keys.mockRestore();
+    }
+  });
+
+  it("checks the issuer, audience, scope and tenant before serving the same four local reads", async () => {
+    const rt = createTestRuntime(config);
+    await rt.init();
+    const { jwk, sign } = await testIssuer();
+    const keys = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input) !== jwksUri) throw new Error("unexpected URL");
+      return Response.json({ keys: [jwk] });
+    });
+    const summary = vi.spyOn(rt.store, "getBiSummary");
+    const sales = vi.spyOn(rt.store, "getSalesDaily");
+    const get = (token: string, path = url, extra = {}) =>
+      rt.app.request(path, { headers: { authorization: "Bearer " + token, ...extra } });
+    try {
+      for (const bad of [
+        await sign({ iss: issuer.slice(0, -1) }), await sign({ aud: "other" }),
+        await sign({ tenant_id: "" }), await sign({ tenant_id: "north!" }), await sign({ tenant_id: undefined }),
+        await sign({}, "JWT"), await sign({}, "at+jwt", (await generateKeyPair("RS256")).privateKey),
+      ]) {
+        const denied = await get(bad);
+        expect(denied.status).toBe(401);
+        expect(denied.headers.get("www-authenticate")).toContain('error="invalid_token"');
+        expect(denied.headers.get("www-authenticate")).toContain('resource_metadata="https://erp.example.com/');
+        expect(await denied.text()).not.toContain(bad);
+      }
+      const scope = await get(await sign({ scope: "mcp:read-write mcp:admin" }));
+      expect(scope.status).toBe(403);
+      expect(scope.headers.get("www-authenticate")).toContain('error="insufficient_scope"');
+      expect((await get(await sign({ tenant_id: "east" }))).status).toBe(403);
+      const token = await sign();
+      expect((await get(token, url, { "x-tenant-id": "south" })).status).toBe(403);
+      expect((await get(token, url + "?tenant=north&tenant=south")).status).toBe(403);
+      expect((await get(token, url + "/approvals", { "x-tenant-id": "north" })).status).toBe(401);
+      const expected = ["erp_bi_summary", "erp_sales_daily", "erp_bi_cashflow", "erp_low_stock_products"];
+      const info = await get(token, url, { origin: "https://erp.example.com" });
+      expect(await info.json()).toMatchObject({ toolsCount: 4, resourcesCount: 0, promptsCount: 0 });
+      const call = (name: string, args = {}) => ({ method: "tools/call", params: { name, arguments: args } });
+      const batch = [
+        { method: "initialize" }, { method: "tools/list" }, ...expected.map(name => call(name)),
+        call("erp_sales_daily", { tenantId: "north", tenant: "south" }),
+        call("erp_gateway_metrics"), call("erp_sync_now"), call("erp_api_get"),
+        { method: "resources/read" }, { method: "prompts/get" },
+      ];
+      const rpc = await rt.app.request(url, {
+        method: "POST",
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify(batch.map((op, id) => ({ jsonrpc: "2.0", id, ...op }))),
+      });
+      const replies = await rpc.json() as Array<{
+        result: { capabilities: object; tools: { name: string }[]; content: { text: string }[] };
+        error?: { code: number };
+      }>;
+      expect(replies).toHaveLength(batch.length);
+      expect(Object.keys(replies[0]!.result.capabilities)).toEqual(["tools"]);
+      expect(replies[1]!.result.tools.map((t: { name: string }) => t.name)).toEqual(expected);
+      expect(summary).toHaveBeenCalledWith("north");
+      expect(JSON.parse(replies[2]!.result.content[0]!.text)).toHaveProperty("revenueTotal");
+      for (const reply of replies.slice(3, 2 + expected.length)) {
+        expect(JSON.parse(reply.result.content[0]!.text).tenantId).toBe("north");
+      }
+      for (const reply of replies.slice(2 + expected.length)) expect(reply.error).toBeDefined();
+      expect(sales.mock.calls.filter(([, limit]) => limit === 30)).toEqual([["north", 30]]);
+
+      const south = await sign({ tenant_id: "south" });
+      for (const versionHeader of ["2025-06-18", "2026-07-28"]) {
+        const res = await rt.app.request(url, {
+          method: "POST",
+          headers: { authorization: "Bearer " + south, "content-type": "application/json",
+            "mcp-protocol-version": versionHeader },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...call("erp_sales_daily") }),
+        });
+        expect(res.status).toBe(200);
+        expect(sales).toHaveBeenLastCalledWith("south", 30);
+      }
+      expect(keys).toHaveBeenCalledTimes(1);
+      const tenant = { "x-tenant-id": "north" };
+      expect(await (await get("test-admin", url, tenant)).json()).toMatchObject({ toolsCount: 46 });
+      expect(await (await get("test-north", url, tenant)).json()).toMatchObject({ toolsCount: 44 });
+      expect((await rt.app.request(url, { headers: { ...tenant, "x-sidecar-key": "test-north" } })).status).toBe(200);
+    } finally {
+      keys.mockRestore();
+      summary.mockRestore();
+      sales.mockRestore();
+    }
   });
 });
 

@@ -23,6 +23,13 @@ const booleanFromEnv = (fallback: boolean | undefined) =>
     return val;
   }, z.boolean().optional());
 
+const oauthUrl = z.string().refine((value) => {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return url.protocol === "https:" && !url.username && !url.password &&
+    !value.includes("?") && !value.includes("#") && (value === url.href || value === url.origin);
+}, "Expected an HTTPS URL without credentials, query or fragment");
+
 const configSchema = z.object({
   erpProvider: z.enum(["bling-v3", "olist-v3", "conta-azul-v2"]).default("bling-v3"),
   gatewayMode: z.enum(["sandbox", "live"]).default("sandbox"),
@@ -169,6 +176,13 @@ const configSchema = z.object({
   allowedTenants: z.array(z.string().min(1)).default([]),
   allowUnauthenticatedLive: z.boolean().default(false),
   encryptionKey: z.string().min(1).optional(),
+
+  mcpOAuth: z.object({
+    issuer: oauthUrl,
+    jwksUri: oauthUrl,
+    resource: oauthUrl.refine(value => URL.canParse(value) &&
+      value === new URL(value).origin + "/_sidecar/mcp", "Expected https://<host>/_sidecar/mcp"),
+  }).optional(),
 
   // MCP Human-in-the-Loop write approval gate
   mcpRequireApprovalForWrites: z.boolean().default(false),
@@ -621,6 +635,15 @@ export function loadConfig(
         ? overrides.encryptionKey
         : env.SIDECAR_ENCRYPTION_KEY || undefined,
 
+    mcpOAuth: overrides.mcpOAuth ?? (
+      env.SIDECAR_MCP_OAUTH_RESOURCE || env.SIDECAR_MCP_OAUTH_ISSUER || env.SIDECAR_MCP_OAUTH_JWKS_URI
+        ? {
+            resource: env.SIDECAR_MCP_OAUTH_RESOURCE,
+            issuer: env.SIDECAR_MCP_OAUTH_ISSUER,
+            jwksUri: env.SIDECAR_MCP_OAUTH_JWKS_URI,
+          }
+        : undefined
+    ),
     mcpRequireApprovalForWrites:
       overrides.mcpRequireApprovalForWrites ??
       (env.SIDECAR_MCP_REQUIRE_APPROVAL_FOR_WRITES === "true" ||

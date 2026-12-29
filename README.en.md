@@ -185,6 +185,22 @@ Works out of the box with **Claude Desktop**, **Claude Code**, **Codex CLI**, **
 
 With a tenant API key, `tools/list` and `GET /_sidecar/mcp` omit the two admin tools `erp_gateway_metrics` and `erp_list_webhook_dlq`. The admin key and `stdio` still show the full catalog.
 
+### Read-only OAuth for HTTP MCP
+
+Keep your sidecar keys for the other routes. To let a client read four reports from its own tenant, set all three URLs and serve the public endpoint over HTTPS. Leave all three unset to keep OAuth off.
+
+```dotenv
+SIDECAR_MCP_OAUTH_RESOURCE=https://erp.example.com/_sidecar/mcp
+SIDECAR_MCP_OAUTH_ISSUER=https://id.example.com/
+SIDECAR_MCP_OAUTH_JWKS_URI=https://id.example.com/.well-known/jwks.json
+```
+
+Configure the external authorization server to require S256 PKCE for the authorization code flow. It must issue RS256 access tokens with `typ: at+jwt`, the exact issuer, the resource URL as audience, `exp`, `iat`, `sub`, `client_id`, `jti`, a trusted `tenant_id` and the space-delimited scope `mcp:read`. The issuer must determine the tenant from membership. A client must never choose this claim. Use 1 to 64 ASCII letters, digits, underscores or hyphens for `tenant_id`. Omit tenant selectors in the request or match this value.
+
+With OAuth enabled, any Origin header on the MCP endpoint must match the resource origin. This also applies to API key requests. Clients without an Origin header can continue to use their keys.
+
+An unauthenticated request gets a 401 challenge pointing to `/.well-known/oauth-protected-resource/_sidecar/mcp`. The same metadata is available at the root well-known path. OAuth callers can list and run `erp_bi_summary`, `erp_sales_daily`, `erp_bi_cashflow` and `erp_low_stock_products`. These read the local mirror. Access to sync, writes, admin tools, resources, prompts and other HTTP routes stays outside this grant.
+
 ### Claude Desktop, Claude Code, Grok Build & Antigravity (`stdio` JSON)
 
 ```json
